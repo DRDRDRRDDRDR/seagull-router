@@ -1,0 +1,22 @@
+build/
+dist/
+node_modules/
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+*.swp
+*~
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 本地实测数据，可能含账号信息
+*.b64
+wlbak*
+wl_restore_source.txt
+*_diag.txt
+dnsmix.log
+drcom.log
