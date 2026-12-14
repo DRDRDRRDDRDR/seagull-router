@@ -20,3 +20,8 @@ wl_restore_source.txt
 *_diag.txt
 dnsmix.log
 drcom.log
+backup/
+backup-nvram*
+wlpin_b64*
+*.local.sh
+*.cfg

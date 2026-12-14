@@ -1,157 +1,195 @@
 #!/bin/sh
-# wlpin.sh — 校园网 AP 自动锁优（FreshTomato / Netgear R7000）
-# 每天扫描 TPSPC-student，把信号最强的 BSSID 写进 wl1_clap_hwaddr（FreshTomato 真正用于
-# STA 锁定的 nvram 键，radio_join 会用它执行 wl join ... -b BSSID）。
-# 只考虑 149/80 信道组（149/153/157/161/165），避开 K2T 的 ch36 与 DFS ch52。
-# 用法: wlpin.sh [scan|apply BSSID|daily|watch|verify|status|install-cron]
-
-IFACE=eth2
-SSID="TPSPC-student"
-KEY=wl1_clap_hwaddr
-LOG=/tmp/wlpin.log
-MARGIN=3
-
+# SeaGull wlpin v2. FreshTomato ARM, wl1 STA only.
+umask 077
+set -f
+# Edit these values in a local copy. Use an SSID without whitespace.
+S=Example-Uplink
+FAST=02:00:00:00:00:01
+SLOW=02:00:00:00:00:02
+K=wl1_clap_hwaddr
+D=/tmp/wlpin2
+mkdir -p "$D" || exit 1
+now() { cut -d. -f1 /proc/uptime; }
+pin() { nvram get "$K"; }
+radio() { wl -i eth2 "$@"; }
 log() {
-  echo "$(date '+%F %T') $*" >> "$LOG"
-  sz=$(wc -c < "$LOG" 2>/dev/null)
-  if [ -n "$sz" ] && [ "$sz" -gt 32768 ]; then
-    tail -c 16384 "$LOG" > "$LOG.t" && mv "$LOG.t" "$LOG"
+  echo "$(date '+%F %T') $*" >> "$D/log"
+  if [ "$(wc -c < "$D/log")" -gt 32768 ]; then
+    tail -100 "$D/log" > "$D/t" && mv "$D/t" "$D/log"
   fi
 }
-
-cur_bssid() { wl -i $IFACE bssid 2>/dev/null | tr -d '\r'; }
-
-cur_rssi() {
-  wl -i $IFACE status 2>/dev/null | sed -n 's/.*RSSI: \(-*[0-9]*\) dBm.*/\1/p' | head -1
+valid() {
+  case "$1" in 00:00:00:00:00:00|FF:FF:FF:FF:FF:FF) return 1;; esac
+  echo "$1" | grep -Eq '^[0-9A-F][02468ACE](:[0-9A-F]{2}){5}$'
 }
-
-scan_best() {
-  wl -i $IFACE scan -s "$SSID" >/dev/null 2>&1
-  i=0
-  out=""
-  while [ $i -lt 4 ]; do
-    sleep 3
-    out=$(wl -i $IFACE scanresults 2>/dev/null)
-    case "$out" in *"BSSID:"*) break ;; esac
-    i=$((i+1))
-  done
-  echo "$out" | awk -v ssid="$SSID" '
-    BEGIN { RS=""; best=""; bestr=0; n=0 }
-    {
-      ok=0; b=""; r=""; ch="";
-      for (j=1; j<=NF; j++) {
-        if ($j=="BSSID:") b=$(j+1);
-        else if ($j=="RSSI:") r=$(j+1);
-        else if ($j=="Channel:") ch=$(j+1);
-        else if ($j=="SSID:") { s=$(j+1); gsub(/"/, "", s); if (s==ssid) ok=1; }
-      }
-      split(ch, a, "/"); p=a[1]+0;
-      if (ok && b!="" && (p==149 || p==153 || p==157 || p==161 || p==165)) {
-        if (n==0 || r+0 > bestr) { bestr=r+0; best=b; n++ }
-      }
+context() {
+  [ "$(nvram get wan_iface) $(nvram get wan_sta) $(nvram get wl1_mode) $(nvram get wl1_ssid)" = "eth2 wl1 sta $S" ]
+}
+# One record per SSID, even when scanresults omits blank lines.
+parse() {
+  awk -v ssid="\"$S\"" '
+  function emit() {
+    if (ok && length(b)==17 && b~/^[0-9A-F][02468ACE]:/ && b!="00:00:00:00:00:00" &&
+        split(b,v,":")==6 && r~/^-[0-9]+$/ && r>=-100 && r<0 && c~/^[0-9]+(\/[0-9]+)?$/) {
+      for(k=1;k<=6;k++) if(v[k]!~/^[0-9A-F][0-9A-F]$/) return
+      print b,r,c
     }
-    END { if (n>0) print best, bestr }
-  '
+  }
+  {sub(/\r$/,"")}
+  $1=="SSID:" {emit(); ok=($2==ssid && NF==2); b=r=c=""; next}
+  $1=="BSSID:" {b=toupper($2); next}
+  $1=="Mode:" {for(i=1;i<NF;i++){if($i=="RSSI:")r=$(i+1); if($i=="Channel:")c=$(i+1)}}
+  END {emit()}'
 }
-
-in_scan() {
-  wl -i $IFACE scanresults 2>/dev/null | grep -q "$1"
+state() {
+  ap=; db=; ch=
+  st=$(radio status 2>/dev/null); code=$?
+  case "$st" in 'Not associated'*|'Not Associated'*) return 1;; esac
+  [ "$code" = 0 ] || return 2
+  set -- $(printf '%s\n' "$st" | parse | head -1)
+  ap=$1; db=$2; ch=$3
+  [ -n "$ap" ] && return 0
+  return 2
 }
-
-apply_bssid() {
-  target="$1"
-  if [ -z "$target" ]; then log "apply: empty target"; return 1; fi
-  old=$(nvram get $KEY)
-  nvram set $KEY="$target"
-  nvram commit
-  log "lock -> $target (was ${old:-none})"
-  wl -i $IFACE disassoc 2>/dev/null
-  return 0
+wan() {
+  ip -4 addr show dev eth2 | awk '$1=="inet" && $2!~/^(0\.|127\.|169\.254\.)/{ok=1} END{exit !ok}' &&
+    ip -4 route show default | grep -Eq ' dev eth2( |$)'
 }
-
-verify_lock() {
-  want=$(nvram get $KEY)
-  b=$(cur_bssid)
-  if [ -n "$want" ] && [ "$b" = "$want" ]; then
-    log "verify ok: $b"
-    return 0
-  fi
-  log "verify FAIL: want=${want:-none} got=${b:-none}; clearing pin"
-  nvram set $KEY=""
-  nvram commit
-  wl -i $IFACE disassoc 2>/dev/null
+probe() {
+  for site in www.baidu.com www.taobao.com; do
+    res=$(curl -4 -s --interface eth2 --noproxy '*' --max-time 4 --max-filesize 65536 -o /dev/null -w '%{http_code} %{time_connect}' "https://$site/robots.txt") || continue
+    case "$res" in '200 '*)
+      ms=$(echo "$res" | awk '{print int($2*1000)}')
+      log "up $ap $ch $db $site connect_ms=$ms"
+      echo "$(now) $ap $ch $ms" >> "$D/history"
+      tail -60 "$D/history" > "$D/h" && mv "$D/h" "$D/history"
+      return 0;;
+    esac
+  done
+  log "https unavailable $ap $ch"
   return 1
 }
-
-daily() {
-  log "daily: scan start"
-  best=$(scan_best)
-  if [ -z "$best" ]; then log "daily: no candidate"; return 0; fi
-  nb=$(echo "$best" | awk '{print $1}')
-  nr=$(echo "$best" | awk '{print $2}')
-  cb=$(cur_bssid)
-  cr=$(cur_rssi)
-  log "daily: best=$nb ($nr dBm) current=${cb:-none} (${cr:-?} dBm)"
-  if [ -z "$cb" ] || [ "$nb" = "$cb" ]; then
-    nvram set $KEY="$nb"
-    nvram commit
-    if [ -z "$cb" ]; then
-      apply_bssid "$nb"
-      sleep 40
-      verify_lock
-    fi
-    return 0
-  fi
-  if in_scan "$cb" && [ -n "$cr" ] && [ "$nr" -lt $((cr + MARGIN)) ]; then
-    log "daily: keep current (hysteresis)"
-    return 0
-  fi
-  apply_bssid "$nb"
-  sleep 40
-  verify_lock
+rank() {
+  touch "$D/history" || return 1
+  awk -v t="$(now)" -v bad="$(cat "$D/bad" 2>/dev/null)" -v fav="$FAST" -v avoid="$SLOW" '
+    BEGIN {split(bad,f," ")}
+    FILENAME!="-" {if(t-$1<7200 && $4>0){j=$2 FS $3; n[j]++; if($4>450) slow[j]++} next}
+    $3~/^(149|153|157|161|52|56|60|64)\/80$/ && $2>=-78 {
+      if($1==f[2] && t-f[1]<3600)next
+      p=$2; key=$1 FS $3
+      if($3~/^1/)p+=4
+      if($1==fav && $3=="149/80" && $2>=-68)p+=8
+      if($1==avoid && $3=="52/80")p-=4
+      if(slow[key]>=3 && slow[key]*2>=n[key])p-=6
+      print $1,$2,$3,p
+    }' "$D/history" - | sort -k4,4nr -k2,2nr
 }
-
+survey() {
+  radio scan -s "$S" >/dev/null 2>&1 || return 1
+  for attempt in 1 2 3; do
+    sleep 3
+    raw=$(radio scanresults 2>/dev/null) || continue
+    rows=$(printf '%s\n' "$raw" | parse)
+    [ -n "$rows" ] || continue
+    list=$(echo "$rows" | rank)
+    [ -n "$list" ] || return 1
+    echo "$list"; return 0
+  done
+  return 1
+}
+match_link() {
+  state && [ "$ap $ch" = "$1 $2" ] && [ "$(pin)" = "$1" ] && wan
+}
+restore() {
+  [ -s "$D/pending" ] || return 0
+  read -r prev next < "$D/pending" || return 1
+  valid "$prev" && valid "$next" && context || return 1
+  if [ "$(pin)" = "$next" ]; then
+    nvram set "$K=$prev" && [ "$(pin)" = "$prev" ] || return 1
+    log "rollback $next -> $prev"
+    echo "$(now) $next" > "$D/bad"
+    radio disassoc || return 1
+  fi
+  rm -f "$D/pending"
+}
+trial() {
+  valid "$1" && valid "$old" && context && [ "$(pin)" = "$old" ] || return 1
+  now > "$D/last" || return 1
+  if [ "$1" = "$old" ]; then
+    log "retry $old"; radio disassoc || return 1
+    for round in 1 2 3 4 5 6; do
+      sleep 7
+      state && [ "$ap" = "$old" ] && wan && probe && return 0
+    done
+    log "retry failed $old"; echo "$(now) $old" > "$D/bad"; return 1
+  fi
+  log "trial $old -> $1 $2"
+  echo "$old $1" > "$D/tmp" && mv "$D/tmp" "$D/pending" || return 1
+  trap 'restore' EXIT
+  trap 'exit 1' HUP INT TERM
+  nvram set "$K=$1" && [ "$(pin)" = "$1" ] && radio disassoc || return 1
+  for round in 1 2 3 4 5 6; do
+    sleep 7
+    match_link "$1" "$2" && probe || continue
+    sleep 3
+    match_link "$1" "$2" && probe && match_link "$1" "$2" && context || continue
+    # The trial is now good. Never undo a verified commit on a later watch.
+    mv "$D/pending" "$D/verified" || return 1
+    if nvram commit; then log "saved $1 $2"; return 0; fi
+    mv "$D/verified" "$D/pending"
+    log 'commit error'; return 1
+  done
+  log "trial failed $1"; return 1
+}
 watch() {
-  b=$(cur_bssid)
-  if [ -z "$b" ]; then
-    log "watch: not associated, rescan"
-    best=$(scan_best)
-    if [ -n "$best" ]; then
-      nb=$(echo "$best" | awk '{print $1}')
-      apply_bssid "$nb"
-    fi
-    return 0
+  state; rc=$?
+  [ "$rc" = 2 ] && { log 'unknown radio status'; return 1; }
+  if [ "$rc" = 0 ] && wan; then probe; return $?; fi
+  sleep 15
+  state; rc=$?
+  [ "$rc" = 2 ] && return 1
+  if [ "$rc" = 0 ] && wan; then probe; return $?; fi
+  if [ -s "$D/last" ]; then
+    last=$(cat "$D/last")
+    [ $(( $(now) - last )) -ge 1200 ] || { log cooldown; return 0; }
   fi
-  if ! ip -4 addr show $IFACE 2>/dev/null | grep -q "inet "; then
-    log "watch: no WAN ip, kick reassoc"
-    wl -i $IFACE disassoc 2>/dev/null
+  if [ "$rc" = 0 ]; then
+    [ "$ap" = "$old" ] && trial "$old" "$ch"; return $?
   fi
+  choices=$(survey) || { log 'no candidate'; return 0; }
+  set -- $(echo "$choices" | head -1)
+  state; rc=$?
+  [ "$rc" = 1 ] || return 0
+  trial "$1" "$3"
 }
-
-status() {
-  echo "pin=$(nvram get $KEY)"
-  echo "bssid=$(cur_bssid) rssi=$(cur_rssi)"
-  wl -i $IFACE status 2>/dev/null | sed -n '1,4p'
-  cru l 2>/dev/null | grep wlpin
-  echo "--- log ---"
-  tail -8 "$LOG" 2>/dev/null
-}
-
-install_cron() {
-  cru d wlpin_daily 2>/dev/null
-  cru d wlpin_watch 2>/dev/null
-  cru a wlpin_daily "30 4 * * * /tmp/wlpin.sh daily"
-  cru a wlpin_watch "*/10 * * * * /tmp/wlpin.sh watch"
-  log "cron installed"
-}
-
+exec 9>"$D/lock"
+flock -n 9 || exit 75
 case "$1" in
-  scan) scan_best ;;
-  apply) apply_bssid "$2"; sleep 40; verify_lock ;;
-  daily) daily ;;
-  watch) watch ;;
-  verify) verify_lock ;;
-  status) status ;;
-  install-cron) install_cron ;;
-  *) echo "usage: $0 [scan|apply BSSID|daily|watch|verify|status|install-cron]" ;;
+  install-cron)
+    cru a wlpin_daily '35 4 * * * /tmp/wlpin.sh daily' &&
+    cru a wlpin_watch '*/10 * * * * /tmp/wlpin.sh watch'; exit $?;;
+  status)
+    echo "v2 pin=$(pin)"; radio status | head -3
+    cru l | grep wlpin; tail -8 "$D/log" 2>/dev/null; exit 0;;
+esac
+context || exit 2
+old=$(pin)
+case "$1" in
+  scan) survey;;
+  verify) valid "$old" && state && [ "$ap" = "$old" ] && wan && probe && match_link "$old" "$ch";;
+  daily|watch|apply)
+    if [ -s "$D/pending" ]; then restore; exit $?; fi
+    valid "$old" && [ "$(now)" -ge 180 ] || exit 2
+    case "$1" in
+      daily)
+        state && wan || exit 0
+        best=$(survey | head -1)
+        log "keep $ap $db $ch candidate=${best:-none}";;
+      watch) watch;;
+      apply)
+        valid "$2" && [ "$2" != "$old" ] || exit 2
+        row=$(survey | awk -v b="$2" '$1==b{print $3;exit}')
+        [ -n "$row" ] && trial "$2" "$row";;
+    esac;;
+  *) echo 'usage: wlpin.sh status|verify|scan|daily|watch|apply BSSID|install-cron'; exit 2;;
 esac
