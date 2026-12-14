@@ -27,7 +27,7 @@ create(){
   VIF="$2"
   SSID="$3"
   PSK="$4"
-  [ -z "$PSK" ] && PSK="Bright7355608"
+  [ -z "$PSK" ] && PSK="<无线密码>"
 
   if [ -z "$UNIT" ] || [ -z "$VIF" ] || [ -z "$SSID" ]; then
     echo "用法: $0 create <unit> <vif> <ssid> [password]"
